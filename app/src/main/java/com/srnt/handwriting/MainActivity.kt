@@ -1,9 +1,10 @@
-package com.srnt.handwriting
+package com.srnt.handmotion
 
 import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.*
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -180,7 +181,7 @@ class MainActivity : ComponentActivity() {
                             val bitmap = imageProxyToBitmap(image)
                             if (bitmap != null) {
                                 val mpImage = BitmapImageBuilder(bitmap).build()
-                                handLandmarker?.detectAsync(mpImage, System.currentTimeMillis())
+                                handLandmarker?.detectAsync(mpImage, SystemClock.uptimeMillis())
                             }
                         } catch (e: Exception) {
                             runOnUiThread { status.text = "Ошибка кадра: ${e.localizedMessage}" }
@@ -205,27 +206,31 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun imageProxyToBitmap(image: ImageProxy): Bitmap? {
-        val y = image.planes[0].buffer
-        val u = image.planes[1].buffer
-        val v = image.planes[2].buffer
-        val ySize = y.remaining()
-        val uSize = u.remaining()
-        val vSize = v.remaining()
-        val nv21 = ByteArray(ySize + uSize + vSize)
-        y.get(nv21, 0, ySize)
-        val rowStride = image.planes[2].rowStride
-        val pixelStride = image.planes[2].pixelStride
         val width = image.width
         val height = image.height
-        var offset = ySize
-        val uBytes = ByteArray(uSize); u.get(uBytes)
-        val vBytes = ByteArray(vSize); v.get(vBytes)
+        val yPlane = image.planes[0]
+        val uPlane = image.planes[1]
+        val vPlane = image.planes[2]
+        val yBuffer = yPlane.buffer.duplicate()
+        val uBuffer = uPlane.buffer.duplicate()
+        val vBuffer = vPlane.buffer.duplicate()
+        val nv21 = ByteArray(width * height * 3 / 2)
+        var output = 0
+
+        for (row in 0 until height) {
+            val rowStart = row * yPlane.rowStride
+            for (col in 0 until width) {
+                val index = rowStart + col * yPlane.pixelStride
+                nv21[output++] = if (index < yBuffer.limit()) yBuffer.get(index) else 0
+            }
+        }
         for (row in 0 until height / 2) {
             for (col in 0 until width / 2) {
-                val vuIndex = row * rowStride + col * pixelStride
-                if (vuIndex < vBytes.size && vuIndex < uBytes.size && offset + 1 < nv21.size) {
-                    nv21[offset++] = vBytes[vuIndex]
-                    nv21[offset++] = uBytes[vuIndex]
+                val uIndex = row * uPlane.rowStride + col * uPlane.pixelStride
+                val vIndex = row * vPlane.rowStride + col * vPlane.pixelStride
+                if (vIndex < vBuffer.limit() && uIndex < uBuffer.limit() && output + 1 < nv21.size) {
+                    nv21[output++] = vBuffer.get(vIndex)
+                    nv21[output++] = uBuffer.get(uIndex)
                 }
             }
         }
