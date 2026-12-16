@@ -22,7 +22,6 @@ import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarkerResult
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.min
 
 /**
@@ -41,7 +40,7 @@ class MainActivity : ComponentActivity() {
     private var cameraProvider: ProcessCameraProvider? = null
     private var handLandmarker: HandLandmarker? = null
     private val cameraExecutor = Executors.newSingleThreadExecutor()
-    private val busy = AtomicBoolean(false)
+    private var lastFrameTimestamp = 0L
     private var running = false
     private var calibrationStep = 0
     private var keyRect: RectF? = null
@@ -146,12 +145,11 @@ class MainActivity : ComponentActivity() {
             val base = BaseOptions.builder().setModelAssetPath("hand_landmarker.task").build()
             val options = HandLandmarker.HandLandmarkerOptions.builder()
                 .setBaseOptions(base)
-                .setRunningMode(RunningMode.LIVE_STREAM)
+                .setRunningMode(RunningMode.VIDEO)
                 .setNumHands(2)
                 .setMinHandDetectionConfidence(0.55f)
                 .setMinHandPresenceConfidence(0.5f)
                 .setMinTrackingConfidence(0.5f)
-                .setResultListener { result, _ -> onHandResult(result) }
                 .setErrorListener { error -> runOnUiThread { status.text = "Hand tracking: ${error.message}" } }
                 .build()
             handLandmarker = HandLandmarker.createFromOptions(this, options)
@@ -174,20 +172,30 @@ class MainActivity : ComponentActivity() {
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .build()
                 analysisUseCase.setAnalyzer(cameraExecutor) { image ->
-                    if (!running || !busy.compareAndSet(false, true)) {
+                    if (!running) {
                         image.close()
                     } else {
+                        var bitmap: Bitmap? = null
+                        var mpImage: com.google.mediapipe.framework.image.MPImage? = null
                         try {
-                            val bitmap = imageProxyToBitmap(image)
+                            bitmap = imageProxyToBitmap(image)
                             if (bitmap != null) {
-                                val mpImage = BitmapImageBuilder(bitmap).build()
-                                handLandmarker?.detectAsync(mpImage, SystemClock.uptimeMillis())
+                                mpImage = BitmapImageBuilder(bitmap).build()
+                                val now = SystemClock.uptimeMillis()
+                                val timestamp = if (now > lastFrameTimestamp) now else lastFrameTimestamp + 1L
+                                lastFrameTimestamp = timestamp
+                                // VIDEO mode processes frames synchronously and sequentially on cameraExecutor.
+                                val result = handLandmarker?.detectForVideo(mpImage, timestamp)
+                                if (result != null) onHandResult(result)
                             }
                         } catch (e: Exception) {
-                            runOnUiThread { status.text = "Ошибка кадра: ${e.localizedMessage}" }
+                            runOnUiThread {
+                                status.text = "Ошибка анализа кадра: ${e.localizedMessage ?: e.javaClass.simpleName}"
+                            }
                         } finally {
+                            try { mpImage?.close() } catch (_: Exception) { }
+                            if (bitmap != null && !bitmap.isRecycled) bitmap.recycle()
                             image.close()
-                            busy.set(false)
                         }
                     }
                 }
@@ -199,8 +207,10 @@ class MainActivity : ComponentActivity() {
                 status.text = "Анализ включён. Покажи руку камере; для раскладки отметь область клавиатуры."
             } catch (e: Exception) {
                 status.text = "Не удалось запустить камеру: ${e.localizedMessage}"
-                handLandmarker?.close()
-                handLandmarker = null
+                cameraExecutor.execute {
+                    try { handLandmarker?.close() } catch (_: Exception) { }
+                    handLandmarker = null
+                }
             }
         }, ContextCompat.getMainExecutor(this))
     }
@@ -280,8 +290,12 @@ class MainActivity : ComponentActivity() {
     private fun stopCamera() {
         running = false
         cameraProvider?.unbindAll()
-        handLandmarker?.close()
-        handLandmarker = null
+        // Close the MediaPipe graph on the same executor that processes frames,
+        // preventing a close/detect race during stop or activity destruction.
+        cameraExecutor.execute {
+            try { handLandmarker?.close() } catch (_: Exception) { }
+            handLandmarker = null
+        }
         currentHands = emptyList()
         currentCandidate = "—"
         overlay.invalidate()
