@@ -110,7 +110,7 @@ class MainActivity : ComponentActivity() {
                 } else {
                     calibrationStep = 1
                     keyRect = null
-                    overlay.invalidate()
+                    this@MainActivity.overlay.postInvalidate()
                     status.text = "Коснись верхнего левого угла области клавиатуры на изображении."
                 }
             }
@@ -257,7 +257,7 @@ class MainActivity : ComponentActivity() {
         runOnUiThread {
             currentHands = hands
             currentCandidate = candidate
-            overlay.invalidate()
+            this@MainActivity.overlay.postInvalidate()
             status.text = if (hands.isEmpty()) {
                 "Рука не обнаружена. Поднеси кисть целиком к камере."
             } else {
