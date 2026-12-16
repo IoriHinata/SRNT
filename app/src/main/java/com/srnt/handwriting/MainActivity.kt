@@ -102,7 +102,7 @@ class MainActivity : ComponentActivity() {
         val save = Button(this).apply { text = "Сохранить PNG"; isAllCaps = false; setOnClickListener { saveSheet() } }
         sheetActions.addView(clear, LinearLayout.LayoutParams(0,42,1f)); sheetActions.addView(save, LinearLayout.LayoutParams(0,42,1f))
         val profileTitle = TextView(this).apply { text = "ПЕРСОНАЛЬНЫЙ ПОЧЕРК"; setTextColor(Color.rgb(90,230,202)); textSize = 14f; setPadding(0,8,0,2) }
-        val phrase = TextView(this).apply { text = "Перепиши фразу со всеми буквами русского алфавита:\n$ pangram".replace("$ ",""); setTextColor(Color.WHITE); textSize = 13f }
+        val phrase = TextView(this).apply { text = "Перепиши фразу со всеми буквами русского алфавита:\n${pangram}"; setTextColor(Color.WHITE); textSize = 13f }
         val profileActions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         profileActions.addView(Button(this).apply { text = "Сфотографировать"; isAllCaps=false; setOnClickListener { capture.launch(null) } }, LinearLayout.LayoutParams(0,42,1f))
         profileActions.addView(Button(this).apply { text = "Загрузить фото"; isAllCaps=false; setOnClickListener { gallery.launch("image/*") } }, LinearLayout.LayoutParams(0,42,1f))
@@ -139,10 +139,17 @@ class MainActivity : ComponentActivity() {
             val p = Preview.Builder().build().also { it.setSurfaceProvider(preview.surfaceProvider) }
             val analysis = ImageAnalysis.Builder().setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
             analysis.setAnalyzer(executor) { image ->
-                try {
-                    if (mode == Mode.VISIBLE) runOcr(image)
-                    else if (mode == Mode.MANUAL || mode == Mode.HIDDEN) track(image)
-                } catch (_: Exception) { } finally { image.close() }
+                if (mode == Mode.VISIBLE) {
+                    // ML Kit works asynchronously: runOcr owns and closes this frame.
+                    runOcr(image)
+                } else {
+                    try {
+                        if (mode == Mode.MANUAL || mode == Mode.HIDDEN) track(image)
+                    } catch (_: Exception) {
+                    } finally {
+                        image.close()
+                    }
+                }
             }
             try { provider.unbindAll(); provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, p, analysis) }
             catch (e: Exception) { status.text = "Камера: ${e.localizedMessage}" }
@@ -151,14 +158,35 @@ class MainActivity : ComponentActivity() {
 
     private fun runOcr(image: ImageProxy) {
         val now = System.currentTimeMillis()
-        if (now-lastOcr < 900 || !busy.compareAndSet(false,true)) return
+        if (now - lastOcr < 900 || !busy.compareAndSet(false, true)) {
+            image.close()
+            return
+        }
         lastOcr = now
-        val media = image.image ?: run { busy.set(false); return }
-        val input = InputImage.fromMediaImage(media, image.imageInfo.rotationDegrees)
-        recognizer.process(input).addOnSuccessListener { r ->
-            runOnUiThread { result.text = r.text.ifBlank { "Текст не обнаружен." } }
-        }.addOnFailureListener { e -> runOnUiThread { result.text = "OCR: ${e.localizedMessage}" } }
-            .addOnCompleteListener { busy.set(false) }
+        try {
+            val media = image.image
+            if (media == null) {
+                busy.set(false)
+                image.close()
+                return
+            }
+            val input = InputImage.fromMediaImage(media, image.imageInfo.rotationDegrees)
+            recognizer.process(input)
+                .addOnSuccessListener { r ->
+                    runOnUiThread { result.text = r.text.ifBlank { "Текст не обнаружен." } }
+                }
+                .addOnFailureListener { e ->
+                    runOnUiThread { result.text = "OCR: ${e.localizedMessage ?: "ошибка обработки изображения"}" }
+                }
+                .addOnCompleteListener {
+                    busy.set(false)
+                    image.close()
+                }
+        } catch (e: Exception) {
+            busy.set(false)
+            image.close()
+            runOnUiThread { result.text = "OCR: ${e.localizedMessage ?: "не удалось обработать кадр"}" }
+        }
     }
 
     private fun track(image: ImageProxy) {
