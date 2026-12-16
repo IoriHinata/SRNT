@@ -39,11 +39,12 @@ class MainActivity : ComponentActivity() {
     private val recognizer by recognizerDelegate
     private var selectedX = -1f
     private var selectedY = -1f
-    private var template: IntArray? = null
-    private var templateW = 15
-    private var templateH = 15
+    private var previousGray: ByteArray? = null
+    private var flowPoints: List<TrackPoint> = emptyList()
     private var frameW = 0
     private var frameH = 0
+    private var trackingLostFrames = 0
+    private data class TrackPoint(val x: Float, val y: Float)
     private var lastOcr = 0L
     private val pangram = "Съешь же ещё этих мягких французских булок, да выпей чаю."
 
@@ -93,8 +94,8 @@ class MainActivity : ComponentActivity() {
         status = TextView(this).apply { text = "HIDDEN: автоматический поиск кончика. РУЧНОЙ: нажми на кончик ручки."; setTextColor(Color.LTGRAY); textSize = 12f; setPadding(2,6,2,6) }
         result = TextView(this).apply { text = "Результат VISIBLE появится здесь."; setTextColor(Color.WHITE); textSize = 14f; setPadding(6,5,6,5) }
         val cameraActions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val select = Button(this).apply { text = "Выбрать точку"; isAllCaps = false; setOnClickListener { mode = Mode.MANUAL; status.text = "Коснись кончика ручки на изображении. Точка будет отслеживаться по шаблону." } }
-        val reset = Button(this).apply { text = "Сбросить точку"; isAllCaps = false; setOnClickListener { template = null; selectedX = -1f; this@MainActivity.overlay.invalidate(); status.text = "Точка сброшена." } }
+        val select = Button(this).apply { text = "Выбрать точку"; isAllCaps = false; setOnClickListener { mode = Mode.MANUAL; previousGray = null; flowPoints = emptyList(); status.text = "Коснись кончика ручки. Точка будет отслеживаться оптическим потоком." } }
+        val reset = Button(this).apply { text = "Сбросить точку"; isAllCaps = false; setOnClickListener { previousGray = null; flowPoints = emptyList(); selectedX = -1f; trackingLostFrames = 0; this@MainActivity.overlay.invalidate(); status.text = "Точка сброшена." } }
         cameraActions.addView(select, LinearLayout.LayoutParams(0,42,1f)); cameraActions.addView(reset, LinearLayout.LayoutParams(0,42,1f))
         sheet = HandwritingSheet()
         val sheetActions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -124,8 +125,8 @@ class MainActivity : ComponentActivity() {
     private fun setMode(m: Mode) {
         mode = m
         when (m) {
-            Mode.HIDDEN -> status.text = "HIDDEN: автоматический поиск контрастного кончика объекта."
-            Mode.MANUAL -> status.text = "РУЧНОЙ: коснись нужной точки ручки. Цвет не используется как критерий."
+            Mode.HIDDEN -> status.text = "HIDDEN: экспериментальный поиск вытянутого контрастного объекта; для точного старта используй РУЧНОЙ."
+            Mode.MANUAL -> status.text = "РУЧНОЙ: выбери кончик ручки. Lucas–Kanade отслеживает движение деталей вокруг точки."
             Mode.VISIBLE -> status.text = "VISIBLE: наведи камеру на текст. Текущий OCR распознаёт печатные символы; русский курсив требует отдельной модели."
             Mode.WRITING -> status.text = "МОЙ ПОЧЕРК: пиши на листе и сохраняй персональные образцы."
         }
@@ -191,57 +192,234 @@ class MainActivity : ComponentActivity() {
 
     private fun track(image: ImageProxy) {
         val plane = image.planes.firstOrNull() ?: return
+        val w = image.width
+        val h = image.height
         val buffer = plane.buffer
-        val w = image.width; val h = image.height
-        val data = ByteArray(buffer.remaining()); buffer.get(data)
-        frameW = w; frameH = h
-        val sx = selectedX
-        if (mode == Mode.MANUAL && sx >= 0f) {
-            val cx = (sx*w).toInt().coerceIn(8,w-9)
-            val cy = (selectedY*h).toInt().coerceIn(8,h-9)
-            val t = template
-            if (t == null) {
-                template = crop(data,w,plane.rowStride,plane.pixelStride,cx,cy)
-                runOnUiThread { status.text = "Шаблон точки сохранён. Идёт поиск похожего участка." }
-            } else {
-                val found = findTemplate(data,w,h,plane.rowStride,plane.pixelStride,t,cx,cy)
-                if (found != null) {
-                    selectedX = found.first.toFloat()/w; selectedY=found.second.toFloat()/h
-                    runOnUiThread { this@MainActivity.overlay.invalidate() }
-                } else runOnUiThread { status.text = "Точка потеряна — выбери её снова." }
+        val raw = ByteArray(buffer.remaining())
+        buffer.get(raw)
+        val gray = ByteArray(w * h)
+        for (y in 0 until h) {
+            val src = y * plane.rowStride
+            val dst = y * w
+            for (x in 0 until w) {
+                val index = src + x * plane.pixelStride
+                gray[dst + x] = if (index in raw.indices) raw[index] else 127
             }
-        } else if (mode == Mode.HIDDEN && template == null) {
-            // Conservative contrast-based candidate; user can switch to manual for reliable initialization.
-            var best = 255; var bx = -1; var by = -1
-            for (y in h/5 until h*4/5 step 5) for (x in w/5 until w*4/5 step 5) {
-                val i=y*plane.rowStride+x*plane.pixelStride
-                if (i in data.indices) { val v=data[i].toInt() and 255; if (v<best) { best=v; bx=x; by=y } }
+        }
+        frameW = w
+        frameH = h
+
+        if (mode == Mode.MANUAL && selectedX >= 0f) {
+            val cx = (selectedX * (w - 1)).toInt().coerceIn(12, w - 13)
+            val cy = (selectedY * (h - 1)).toInt().coerceIn(12, h - 13)
+            val previous = previousGray
+            if (previous == null || flowPoints.isEmpty()) {
+                flowPoints = detectCorners(gray, w, h, cx, cy)
+                previousGray = gray
+                trackingLostFrames = 0
+                runOnUiThread {
+                    status.text = if (flowPoints.size >= 3)
+                        "Захвачено ${flowPoints.size} деталей. Отслеживание Lucas–Kanade активно."
+                    else "Мало деталей вокруг точки. Выбери участок ручки с текстурой/гранями."
+                }
+                return
             }
-            if (bx>=0 && best<100) {
-                selectedX=bx.toFloat()/w; selectedY=by.toFloat()/h
-                runOnUiThread { this@MainActivity.overlay.invalidate() }
+
+            val moved = ArrayList<TrackPoint>()
+            for (point in flowPoints) {
+                val next = lucasKanade(previous, gray, w, h, point)
+                if (next != null) {
+                    val back = lucasKanade(gray, previous, w, h, next)
+                    if (back != null && distance(back, point) < 2.5f) moved.add(next)
+                }
+            }
+
+            if (moved.size >= 3) {
+                // Recompute paired displacements and reject outliers with forward-backward validation.
+                val pairedDx = ArrayList<Float>()
+                val pairedDy = ArrayList<Float>()
+                for (point in flowPoints) {
+                    val next = lucasKanade(previous, gray, w, h, point) ?: continue
+                    val back = lucasKanade(gray, previous, w, h, next) ?: continue
+                    if (distance(back, point) < 2.5f) {
+                        pairedDx.add(next.x - point.x)
+                        pairedDy.add(next.y - point.y)
+                    }
+                }
+                if (pairedDx.size >= 3) {
+                    val moveX = median(pairedDx)
+                    val moveY = median(pairedDy)
+                    val predictedX = cx + moveX
+                    val predictedY = cy + moveY
+                    if (abs(moveX) < 45f && abs(moveY) < 45f &&
+                        predictedX in 8f..(w - 9).toFloat() && predictedY in 8f..(h - 9).toFloat()) {
+                        selectedX = predictedX / w
+                        selectedY = predictedY / h
+                        flowPoints = moved
+                        trackingLostFrames = 0
+                        runOnUiThread { overlay.invalidate() }
+                    } else {
+                        trackingLostFrames++
+                    }
+                } else trackingLostFrames++
+            } else trackingLostFrames++
+
+            previousGray = gray
+            if (trackingLostFrames > 2) {
+                val reacquired = detectCorners(gray, w, h, cx, cy)
+                if (reacquired.size >= 3) {
+                    flowPoints = reacquired
+                    trackingLostFrames = 0
+                    runOnUiThread { status.text = "Точки повторно захвачены. Продолжаю отслеживание." }
+                } else {
+                    flowPoints = emptyList()
+                    runOnUiThread { status.text = "Потеряно отслеживание. Выбери точку на ручке заново." }
+                }
+            }
+        } else if (mode == Mode.HIDDEN) {
+            // Automatic initialization is intentionally conservative: seek a compact,
+            // elongated dark component instead of selecting the darkest pixel.
+            val candidate = findElongatedCandidate(gray, w, h)
+            if (candidate != null) {
+                selectedX = candidate.x / w
+                selectedY = candidate.y / h
+                previousGray = null
+                flowPoints = emptyList()
+                runOnUiThread { overlay.invalidate(); status.text = "Найден вытянутый объект. Если маркер не на кончике — уточни точку в РУЧНОМ режиме." }
             }
         }
     }
 
-    private fun crop(a: ByteArray,w:Int,row:Int,pixel:Int,cx:Int,cy:Int):IntArray {
-        val out=IntArray(225); var k=0
-        for (dy in -7..7) for (dx in -7..7) { val i=(cy+dy)*row+(cx+dx)*pixel; out[k++]=if(i in a.indices) a[i].toInt() and 255 else 128 }
-        return out
+    private fun detectCorners(a: ByteArray, w: Int, h: Int, cx: Int, cy: Int): List<TrackPoint> {
+        val candidates = ArrayList<Pair<Float, TrackPoint>>()
+        for (y in (cy - 24).coerceAtLeast(5)..(cy + 24).coerceAtMost(h - 6) step 2) {
+            for (x in (cx - 24).coerceAtLeast(5)..(cx + 24).coerceAtMost(w - 6) step 2) {
+                var xx = 0.0; var yy = 0.0; var xy = 0.0
+                for (dy in -2..2) for (dx in -2..2) {
+                    val px = x + dx; val py = y + dy
+                    val gx = (a[py * w + px + 1].toInt() and 255) - (a[py * w + px - 1].toInt() and 255)
+                    val gy = (a[(py + 1) * w + px].toInt() and 255) - (a[(py - 1) * w + px].toInt() and 255)
+                    xx += gx.toDouble() * gx
+                    yy += gy.toDouble() * gy
+                    xy += gx.toDouble() * gy
+                }
+                val trace = xx + yy
+                val det = xx * yy - xy * xy
+                val score = ((trace - kotlin.math.sqrt(kotlin.math.max(0.0, trace * trace - 4.0 * det))) / 2.0).toFloat()
+                if (score > 500f) candidates.add(score to TrackPoint(x.toFloat(), y.toFloat()))
+            }
+        }
+        val selected = ArrayList<TrackPoint>()
+        for ((_, p) in candidates.sortedByDescending { it.first }) {
+            if (selected.none { distance(it, p) < 6f }) selected.add(p)
+            if (selected.size == 12) break
+        }
+        return selected
     }
 
-    private fun findTemplate(a:ByteArray,w:Int,h:Int,row:Int,pixel:Int,t:IntArray,cx:Int,cy:Int):Pair<Int,Int>? {
-        var best=Long.MAX_VALUE; var bx=-1; var by=-1
-        for (y in (cy-35).coerceAtLeast(8)..(cy+35).coerceAtMost(h-9) step 3)
-            for (x in (cx-35).coerceAtLeast(8)..(cx+35).coerceAtMost(w-9) step 3) {
-                var score=0L; var k=0
-                for (dy in -7..7 step 2) for (dx in -7..7 step 2) {
-                    val i=(y+dy)*row+(x+dx)*pixel
-                    score += abs((a[i].toInt() and 255)-t[(dy+7)/2*8+(dx+7)/2]).toLong(); k++
-                }
-                if(score<best) { best=score; bx=x; by=y }
+    private fun lucasKanade(
+        previous: ByteArray, current: ByteArray, w: Int, h: Int, point: TrackPoint
+    ): TrackPoint? {
+        var dx = 0f
+        var dy = 0f
+        for (iteration in 0 until 5) {
+            var gxx = 0.0; var gxy = 0.0; var gyy = 0.0
+            var bx = 0.0; var by = 0.0
+            var error = 0.0
+            var count = 0
+            val px = point.x.toInt()
+            val py = point.y.toInt()
+            for (oy in -4..4) for (ox in -4..4) {
+                val x = px + ox
+                val y = py + oy
+                val nx = (x + dx).toInt()
+                val ny = (y + dy).toInt()
+                if (x < 2 || y < 2 || x >= w - 2 || y >= h - 2 ||
+                    nx < 2 || ny < 2 || nx >= w - 2 || ny >= h - 2) continue
+                val gx = ((previous[y * w + x + 1].toInt() and 255) -
+                    (previous[y * w + x - 1].toInt() and 255)).toDouble()
+                val gy = ((previous[(y + 1) * w + x].toInt() and 255) -
+                    (previous[(y - 1) * w + x].toInt() and 255)).toDouble()
+                val temporal = ((current[ny * w + nx].toInt() and 255) -
+                    (previous[y * w + x].toInt() and 255)).toDouble()
+                gxx += gx * gx; gxy += gx * gy; gyy += gy * gy
+                bx += gx * temporal; by += gy * temporal
+                error += abs(temporal); count++
             }
-        return if(bx>=0 && best<kotlin.math.max(1,t.sumOf { it.toLong() }/5)) bx to by else null
+            val determinant = gxx * gyy - gxy * gxy
+            if (count < 40 || determinant < 1e5) return null
+            val stepX = ((gxy * by - gyy * bx) / determinant).toFloat()
+            val stepY = ((gxy * bx - gxx * by) / determinant).toFloat()
+            if (!stepX.isFinite() || !stepY.isFinite() || abs(stepX) > 8f || abs(stepY) > 8f) return null
+            dx += stepX
+            dy += stepY
+            if (abs(stepX) + abs(stepY) < 0.03f) break
+        }
+        val out = TrackPoint(point.x + dx, point.y + dy)
+        return if (out.x in 5f..(w - 6).toFloat() && out.y in 5f..(h - 6).toFloat()) out else null
+    }
+
+    private fun distance(a: TrackPoint, b: TrackPoint): Float {
+        val dx = a.x - b.x; val dy = a.y - b.y
+        return kotlin.math.sqrt(dx * dx + dy * dy)
+    }
+
+    private fun median(values: List<Float>): Float {
+        if (values.isEmpty()) return 0f
+        val sorted = values.sorted()
+        return sorted[sorted.size / 2]
+    }
+
+    private fun findElongatedCandidate(a: ByteArray, w: Int, h: Int): TrackPoint? {
+        // Contrast-independent of hue: use luminance segmentation, then reject compact regions.
+        val sample = ArrayList<Int>()
+        for (y in h / 5 until h * 4 / 5 step 8) for (x in w / 5 until w * 4 / 5 step 8)
+            sample.add(a[y * w + x].toInt() and 255)
+        if (sample.isEmpty()) return null
+        val threshold = (median(sample.map { it.toFloat() }) * 0.62f).toInt().coerceIn(25, 145)
+        val step = 3
+        val sw = w / step
+        val sh = h / step
+        val seen = BooleanArray(sw * sh)
+        var best: TrackPoint? = null
+        var bestScore = 0f
+        for (gy in 2 until sh - 2) for (gx in 2 until sw - 2) {
+            val start = gy * sw + gx
+            if (seen[start]) continue
+            val px = gx * step; val py = gy * step
+            if ((a[py * w + px].toInt() and 255) > threshold) { seen[start] = true; continue }
+            val queue = ArrayList<Int>(); queue.add(start); seen[start] = true
+            var minX = gx; var maxX = gx; var minY = gy; var maxY = gy
+            var sumX = 0L; var sumY = 0L
+            var n = 0
+            var qi = 0
+            while (qi < queue.size && queue.size < 1800) {
+                val idx = queue[qi++]; val x = idx % sw; val y = idx / sw
+                minX = minOf(minX, x); maxX = maxOf(maxX, x)
+                minY = minOf(minY, y); maxY = maxOf(maxY, y)
+                sumX += x; sumY += y; n++
+                for (oy in -1..1) for (ox in -1..1) {
+                    val nx = x + ox; val ny = y + oy
+                    if (nx !in 1 until sw - 1 || ny !in 1 until sh - 1) continue
+                    val ni = ny * sw + nx
+                    if (!seen[ni] && (a[(ny * step) * w + nx * step].toInt() and 255) <= threshold) {
+                        seen[ni] = true; queue.add(ni)
+                    }
+                }
+            }
+            val bw = maxX - minX + 1; val bh = maxY - minY + 1
+            val longSide = maxOf(bw, bh).toFloat()
+            val shortSide = minOf(bw, bh).toFloat()
+            val aspect = longSide / shortSide.coerceAtLeast(1f)
+            if (n in 12..500 && aspect > 3.2f && longSide > 12f) {
+                val score = n * aspect
+                if (score > bestScore) {
+                    bestScore = score
+                    best = TrackPoint((sumX.toFloat() / n) * step, (sumY.toFloat() / n) * step)
+                }
+            }
+        }
+        return best
     }
 
     private inner class TrackingOverlay : View(this@MainActivity) {
@@ -250,8 +428,8 @@ class MainActivity : ComponentActivity() {
         override fun onTouchEvent(e:MotionEvent):Boolean {
             if(e.action==MotionEvent.ACTION_UP && (mode==Mode.MANUAL || mode==Mode.HIDDEN)) {
                 selectedX=(e.x/width).coerceIn(0f,1f); selectedY=(e.y/height).coerceIn(0f,1f)
-                template=null; mode=Mode.MANUAL; invalidate()
-                status.text="Точка выбрана. Захватываю визуальный шаблон…"
+                previousGray=null; flowPoints=emptyList(); trackingLostFrames=0; mode=Mode.MANUAL; invalidate()
+                status.text="Точка выбрана. Ищу характерные детали для оптического отслеживания…"
                 return true
             }
             return true
