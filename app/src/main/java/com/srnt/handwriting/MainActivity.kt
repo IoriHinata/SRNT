@@ -1,247 +1,250 @@
 package com.srnt.handwriting
 
-import android.Manifest
-import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.net.Uri
 import android.os.Bundle
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.widget.Button
+import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.camera.core.CameraSelector
-import androidx.camera.core.ImageAnalysis
-import androidx.camera.core.ImageProxy
-import androidx.camera.core.Preview
-import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.view.PreviewView
-import androidx.core.content.ContextCompat
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.text.TextRecognition
-import com.google.mlkit.vision.text.latin.TextRecognizerOptions
-import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.math.sqrt
+import java.io.File
+import java.io.FileOutputStream
 
 class MainActivity : ComponentActivity() {
-    private enum class Mode { HIDDEN, VISIBLE }
-    private var mode = Mode.HIDDEN
-    private lateinit var previewView: PreviewView
-    private lateinit var drawingView: DrawingView
+    private lateinit var sheet: HandwritingSheet
     private lateinit var status: TextView
-    private lateinit var recognized: TextView
-    private val cameraExecutor = Executors.newSingleThreadExecutor()
-    private val recognizerDelegate = lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
-    private val recognizer by recognizerDelegate
-    private val processingText = AtomicBoolean(false)
+    private lateinit var samplePreview: ImageView
 
-    private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) startCamera() else status.text = "Разреши доступ к камере в настройках Android"
+    private val pangram = "Съешь же ещё этих мягких французских булок, да выпей чаю."
+
+    private val galleryPicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+        if (uri != null) {
+            try {
+                contentResolver.openInputStream(uri)?.use { stream ->
+                    val bitmap = BitmapFactory.decodeStream(stream)
+                    if (bitmap != null) saveCalibration(bitmap)
+                }
+            } catch (e: Exception) {
+                status.text = "Не удалось открыть изображение: ${e.localizedMessage}"
+            }
+        }
+    }
+
+    private val cameraCapture = registerForActivityResult(ActivityResultContracts.TakePicturePreview()) { bitmap: Bitmap? ->
+        if (bitmap != null) saveCalibration(bitmap)
+        else status.text = "Фотография не получена."
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         buildUi()
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-            startCamera()
-        } else permission.launch(Manifest.permission.CAMERA)
+        loadCalibration()
     }
 
     private fun buildUi() {
-        val page = LinearLayout(this).apply {
+        val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(18, 24, 18, 16)
-            setBackgroundColor(Color.rgb(10, 17, 25))
+            setPadding(16, 18, 16, 14)
+            setBackgroundColor(Color.rgb(13, 20, 28))
         }
-        val heading = TextView(this).apply {
-            text = "SRNT  /  HANDWRITING LAB"
-            setTextColor(Color.rgb(91, 231, 205))
-            textSize = 18f
+        val title = TextView(this).apply {
+            text = "SRNT  /  МОЙ ПОЧЕРК"
+            textSize = 20f
+            setTextColor(Color.rgb(90, 230, 202))
             gravity = Gravity.CENTER_VERTICAL
         }
-        status = TextView(this).apply {
-            text = "Ожидание камеры…"
-            setTextColor(Color.LTGRAY)
+        val subtitle = TextView(this).apply {
+            text = "Пишите от руки на листе. Образец почерка можно загрузить ниже."
             textSize = 13f
-            setPadding(0, 8, 0, 12)
+            setTextColor(Color.LTGRAY)
+            setPadding(0, 5, 0, 10)
         }
-        val modes = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val hidden = makeButton("HIDDEN · траектория")
-        val visible = makeButton("VISIBLE · текст")
-        hidden.setOnClickListener { setMode(Mode.HIDDEN) }
-        visible.setOnClickListener { setMode(Mode.VISIBLE) }
-        modes.addView(hidden, LinearLayout.LayoutParams(0, 48, 1f).apply { rightMargin = 6 })
-        modes.addView(visible, LinearLayout.LayoutParams(0, 48, 1f).apply { leftMargin = 6 })
 
-        val cameraFrame = android.widget.FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-        previewView = PreviewView(this).apply {
-            scaleType = PreviewView.ScaleType.FILL_CENTER
-            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+        sheet = HandwritingSheet(this)
+        val sheetFrame = android.widget.FrameLayout(this).apply {
+            setBackgroundColor(Color.WHITE)
+            addView(sheet, android.widget.FrameLayout.LayoutParams(-1, -1))
         }
-        drawingView = DrawingView(this)
-        cameraFrame.addView(previewView, android.widget.FrameLayout.LayoutParams(-1, -1))
-        cameraFrame.addView(drawingView, android.widget.FrameLayout.LayoutParams(-1, -1))
 
-        recognized = TextView(this).apply {
-            text = "Результат распознавания появится здесь."
+        val sheetButtons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val clearButton = button("Очистить лист")
+        val saveButton = button("Сохранить лист")
+        clearButton.setOnClickListener { sheet.clearSheet(); status.text = "Лист очищен." }
+        saveButton.setOnClickListener { saveSheet() }
+        sheetButtons.addView(clearButton, LinearLayout.LayoutParams(0, 46, 1f).apply { rightMargin = 5 })
+        sheetButtons.addView(saveButton, LinearLayout.LayoutParams(0, 46, 1f).apply { leftMargin = 5 })
+
+        val calibrationTitle = TextView(this).apply {
+            text = "ОБУЧЕНИЕ ПОЧЕРКУ"
+            textSize = 15f
+            setTextColor(Color.rgb(90, 230, 202))
+            setPadding(0, 12, 0, 4)
+        }
+        val phrase = TextView(this).apply {
+            text = "Перепишите фразу полностью, сохраняя обычный почерк:\n\n$ pangram"
+                .replace("$ ", "")
+            textSize = 15f
             setTextColor(Color.WHITE)
-            textSize = 16f
-            setPadding(12, 14, 12, 14)
-            setBackgroundColor(Color.rgb(22, 34, 45))
         }
-        val clear = makeButton("Очистить траекторию")
-        clear.setOnClickListener { drawingView.clear() }
+        val sampleButtons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val cameraButton = button("Сфотографировать")
+        val uploadButton = button("Загрузить фото")
+        cameraButton.setOnClickListener { cameraCapture.launch(null) }
+        uploadButton.setOnClickListener { galleryPicker.launch("image/*") }
+        sampleButtons.addView(cameraButton, LinearLayout.LayoutParams(0, 46, 1f).apply { rightMargin = 5 })
+        sampleButtons.addView(uploadButton, LinearLayout.LayoutParams(0, 46, 1f).apply { leftMargin = 5 })
 
-        page.addView(heading)
-        page.addView(status)
-        page.addView(modes)
-        page.addView(cameraFrame, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = 12 })
-        page.addView(recognized, LinearLayout.LayoutParams(-1, -2).apply { topMargin = 10 })
-        page.addView(clear, LinearLayout.LayoutParams(-1, 46).apply { topMargin = 8 })
-        setContentView(page)
-        setMode(Mode.HIDDEN)
+        samplePreview = ImageView(this).apply {
+            adjustViewBounds = true
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setBackgroundColor(Color.rgb(30, 40, 50))
+        }
+        status = TextView(this).apply {
+            text = "Профиль почерка ещё не создан."
+            textSize = 13f
+            setTextColor(Color.LTGRAY)
+            setPadding(0, 8, 0, 4)
+        }
+        val explanation = TextView(this).apply {
+            text = "Важно: фотография сохраняется как персональный образец. Одна фраза помогает собрать эталон, но сама по себе ещё не обучает надёжную модель распознавания связного русского почерка."
+            textSize = 12f
+            setTextColor(Color.rgb(190, 199, 208))
+            setPadding(0, 4, 0, 8)
+        }
+
+        root.addView(title)
+        root.addView(subtitle)
+        root.addView(sheetFrame, LinearLayout.LayoutParams(-1, 0, 1f))
+        root.addView(sheetButtons)
+        root.addView(calibrationTitle)
+        root.addView(phrase)
+        root.addView(sampleButtons)
+        root.addView(samplePreview, LinearLayout.LayoutParams(-1, 110).apply { topMargin = 8 })
+        root.addView(status)
+        root.addView(explanation)
+
+        val scroll = ScrollView(this).apply { addView(root) }
+        setContentView(scroll)
     }
 
-    private fun makeButton(label: String) = Button(this).apply {
+    private fun button(label: String) = Button(this).apply {
         text = label
         isAllCaps = false
+        textSize = 12f
         setTextColor(Color.WHITE)
-        setBackgroundColor(Color.rgb(25, 75, 78))
+        setBackgroundColor(Color.rgb(27, 76, 78))
     }
 
-    private fun setMode(next: Mode) {
-        mode = next
-        drawingView.visibility = if (next == Mode.HIDDEN) View.VISIBLE else View.GONE
-        status.text = if (next == Mode.HIDDEN)
-            "HIDDEN: поиск контрастной точки. Используй яркий маркер для теста."
-        else "VISIBLE: распознавание текста на листе через камеру."
-    }
-
-    private fun startCamera() {
-        val future = ProcessCameraProvider.getInstance(this)
-        future.addListener({
-            val provider = future.get()
-            val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
-            val analysis = ImageAnalysis.Builder()
-                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                .build()
-            analysis.setAnalyzer(cameraExecutor) { image ->
-                if (mode == Mode.HIDDEN) trackDarkPoint(image) else recognizeText(image)
-            }
-            try {
-                provider.unbindAll()
-                provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
-            } catch (e: Exception) {
-                runOnUiThread { status.text = "Не удалось запустить камеру: ${e.localizedMessage}" }
-            }
-        }, ContextCompat.getMainExecutor(this))
-    }
-
-    private fun trackDarkPoint(proxy: ImageProxy) {
+    private fun saveCalibration(bitmap: Bitmap) {
         try {
-            val plane = proxy.planes.firstOrNull() ?: return
-            val buffer = plane.buffer
-            val width = proxy.width
-            val height = proxy.height
-            val rowStride = plane.rowStride
-            val pixelStride = plane.pixelStride
-            val left = width / 5
-            val right = width * 4 / 5
-            val top = height / 5
-            val bottom = height * 4 / 5
-            var bestX = -1
-            var bestY = -1
-            var bestValue = 256
-            var y = top
-            while (y < bottom) {
-                var x = left
-                while (x < right) {
-                    val index = y * rowStride + x * pixelStride
-                    if (index < buffer.limit()) {
-                        val value = buffer.get(index).toInt() and 0xff
-                        if (value < bestValue) {
-                            bestValue = value
-                            bestX = x
-                            bestY = y
-                        }
-                    }
-                    x += 3
-                }
-                y += 3
-            }
-            if (bestX >= 0 && bestValue < 95) {
-                val nx = bestX.toFloat() / width
-                val ny = bestY.toFloat() / height
-                runOnUiThread { drawingView.addPoint(nx, ny) }
-            }
-        } catch (_: Exception) {
-        } finally {
-            proxy.close()
+            val file = File(filesDir, "handwriting_calibration.png")
+            FileOutputStream(file).use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            samplePreview.setImageBitmap(bitmap)
+            status.text = "Образец сохранён (${bitmap.width} × ${bitmap.height})."
+        } catch (e: Exception) {
+            status.text = "Не удалось сохранить образец: ${e.localizedMessage}"
         }
     }
 
-    private fun recognizeText(proxy: ImageProxy) {
-        val media = proxy.image
-        if (media == null || !processingText.compareAndSet(false, true)) {
-            proxy.close()
-            return
+    private fun loadCalibration() {
+        val file = File(filesDir, "handwriting_calibration.png")
+        if (file.exists()) {
+            val bitmap = BitmapFactory.decodeFile(file.absolutePath)
+            if (bitmap != null) {
+                samplePreview.setImageBitmap(bitmap)
+                status.text = "Загружен сохранённый образец (${bitmap.width} × ${bitmap.height})."
+            }
         }
-        val input = InputImage.fromMediaImage(media, proxy.imageInfo.rotationDegrees)
-        recognizer.process(input)
-            .addOnSuccessListener { result ->
-                val text = result.text.ifBlank { "Текст пока не обнаружен. Наведи камеру на написанное." }
-                runOnUiThread { recognized.text = text }
-            }
-            .addOnFailureListener { error ->
-                runOnUiThread { recognized.text = "Ошибка OCR: ${error.localizedMessage}" }
-            }
-            .addOnCompleteListener {
-                processingText.set(false)
-                proxy.close()
-            }
     }
 
-    override fun onDestroy() {
-        super.onDestroy()
-        cameraExecutor.shutdown()
-        if (recognizerDelegate.isInitialized()) recognizer.close()
+    private fun saveSheet() {
+        try {
+            val bitmap = sheet.exportBitmap()
+            val file = File(filesDir, "handwriting_sheet_${System.currentTimeMillis()}.png")
+            FileOutputStream(file).use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            status.text = "Лист сохранён в памяти приложения: ${file.name}"
+        } catch (e: Exception) {
+            status.text = "Не удалось сохранить лист: ${e.localizedMessage}"
+        }
     }
 
-    private class DrawingView(context: android.content.Context) : View(context) {
-        private val points = ArrayList<Pair<Float, Float>>()
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.rgb(77, 245, 207)
+    private class HandwritingSheet(context: android.content.Context) : View(context) {
+        private val paths = mutableListOf<Path>()
+        private var activePath: Path? = null
+        private val ink = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(20, 28, 38)
             style = Paint.Style.STROKE
-            strokeWidth = 5f
+            strokeWidth = 5.5f
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
         }
-        private val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(255, 190, 70) }
-        @Synchronized fun addPoint(x: Float, y: Float) {
-            if (points.isEmpty() || distance(points.last(), x, y) > 0.0025f) {
-                points.add(x to y)
-                if (points.size > 2500) points.removeAt(0)
-                postInvalidate()
-            }
+        private val paper = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+        private val ruling = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(226, 234, 240)
+            strokeWidth = 1f
         }
-        @Synchronized fun clear() { points.clear(); invalidate() }
-        private fun distance(p: Pair<Float, Float>, x: Float, y: Float) =
-            sqrt((p.first - x) * (p.first - x) + (p.second - y) * (p.second - y))
+
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            val snapshot = synchronized(this) { points.toList() }
-            if (snapshot.size < 2) return
-            val path = Path()
-            path.moveTo(snapshot[0].first * width, snapshot[0].second * height)
-            for (i in 1 until snapshot.size) path.lineTo(snapshot[i].first * width, snapshot[i].second * height)
-            canvas.drawPath(path, paint)
-            val last = snapshot.last()
-            canvas.drawCircle(last.first * width, last.second * height, 9f, dot)
+            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), paper)
+            var y = 44f
+            while (y < height) {
+                canvas.drawLine(18f, y, width - 18f, y, ruling)
+                y += 38f
+            }
+            synchronized(paths) {
+                paths.forEach { canvas.drawPath(it, ink) }
+                activePath?.let { canvas.drawPath(it, ink) }
+            }
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            val x = event.x.coerceIn(0f, width.toFloat())
+            val y = event.y.coerceIn(0f, height.toFloat())
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    activePath = Path().apply { moveTo(x, y) }
+                    invalidate()
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    activePath?.lineTo(x, y)
+                    invalidate()
+                    return true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    synchronized(paths) { activePath?.let { paths.add(it) } }
+                    activePath = null
+                    invalidate()
+                    return true
+                }
+            }
+            return true
+        }
+
+        fun clearSheet() {
+            synchronized(paths) { paths.clear(); activePath = null }
+            invalidate()
+        }
+
+        fun exportBitmap(): Bitmap {
+            val w = width.coerceAtLeast(1)
+            val h = height.coerceAtLeast(1)
+            return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { bitmap ->
+                val canvas = Canvas(bitmap)
+                draw(canvas)
+            }
         }
     }
 }
