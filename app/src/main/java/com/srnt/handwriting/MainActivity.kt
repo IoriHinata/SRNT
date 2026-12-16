@@ -14,7 +14,6 @@ import android.view.View
 import android.widget.Button
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
@@ -134,8 +133,7 @@ class MainActivity : ComponentActivity() {
         root.addView(status)
         root.addView(explanation)
 
-        val scroll = ScrollView(this).apply { addView(root) }
-        setContentView(scroll)
+        setContentView(root)
     }
 
     private fun button(label: String) = Button(this).apply {
