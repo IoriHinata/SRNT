@@ -94,7 +94,7 @@ class MainActivity : ComponentActivity() {
         result = TextView(this).apply { text = "Результат VISIBLE появится здесь."; setTextColor(Color.WHITE); textSize = 14f; setPadding(6,5,6,5) }
         val cameraActions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val select = Button(this).apply { text = "Выбрать точку"; isAllCaps = false; setOnClickListener { mode = Mode.MANUAL; status.text = "Коснись кончика ручки на изображении. Точка будет отслеживаться по шаблону." } }
-        val reset = Button(this).apply { text = "Сбросить точку"; isAllCaps = false; setOnClickListener { template = null; selectedX = -1f; overlay.invalidate(); status.text = "Точка сброшена." } }
+        val reset = Button(this).apply { text = "Сбросить точку"; isAllCaps = false; setOnClickListener { template = null; selectedX = -1f; this@MainActivity.overlay.invalidate(); status.text = "Точка сброшена." } }
         cameraActions.addView(select, LinearLayout.LayoutParams(0,42,1f)); cameraActions.addView(reset, LinearLayout.LayoutParams(0,42,1f))
         sheet = HandwritingSheet()
         val sheetActions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -129,7 +129,7 @@ class MainActivity : ComponentActivity() {
             Mode.VISIBLE -> status.text = "VISIBLE: наведи камеру на текст. Текущий OCR распознаёт печатные символы; русский курсив требует отдельной модели."
             Mode.WRITING -> status.text = "МОЙ ПОЧЕРК: пиши на листе и сохраняй персональные образцы."
         }
-        overlay.invalidate()
+        this@MainActivity.overlay.invalidate()
     }
 
     private fun startCamera() {
@@ -179,7 +179,7 @@ class MainActivity : ComponentActivity() {
                 val found = findTemplate(data,w,h,plane.rowStride,plane.pixelStride,t,cx,cy)
                 if (found != null) {
                     selectedX = found.first.toFloat()/w; selectedY=found.second.toFloat()/h
-                    runOnUiThread { overlay.invalidate() }
+                    runOnUiThread { this@MainActivity.overlay.invalidate() }
                 } else runOnUiThread { status.text = "Точка потеряна — выбери её снова." }
             }
         } else if (mode == Mode.HIDDEN && template == null) {
@@ -191,7 +191,7 @@ class MainActivity : ComponentActivity() {
             }
             if (bx>=0 && best<100) {
                 selectedX=bx.toFloat()/w; selectedY=by.toFloat()/h
-                runOnUiThread { overlay.invalidate() }
+                runOnUiThread { this@MainActivity.overlay.invalidate() }
             }
         }
     }
