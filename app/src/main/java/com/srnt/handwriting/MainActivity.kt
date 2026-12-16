@@ -412,10 +412,61 @@ class MainActivity : ComponentActivity() {
             val shortSide = minOf(bw, bh).toFloat()
             val aspect = longSide / shortSide.coerceAtLeast(1f)
             if (n in 12..500 && aspect > 3.2f && longSide > 12f) {
+                // PCA axis and tapered-end test: the writing tip is often the narrower end.
+                val centerX = sumX.toDouble() / n
+                val centerY = sumY.toDouble() / n
+                var cxx = 0.0; var cyy = 0.0; var cxy = 0.0
+                for (idx in queue) {
+                    val x = (idx % sw).toDouble() - centerX
+                    val y = (idx / sw).toDouble() - centerY
+                    cxx += x * x; cyy += y * y; cxy += x * y
+                }
+                val angle = 0.5 * kotlin.math.atan2(2.0 * cxy, cxx - cyy)
+                val ax = kotlin.math.cos(angle); val ay = kotlin.math.sin(angle)
+                val projections = DoubleArray(n)
+                val widths = DoubleArray(n)
+                var pMin = Double.POSITIVE_INFINITY
+                var pMax = Double.NEGATIVE_INFINITY
+                var k = 0
+                for (idx in queue) {
+                    val x = idx % sw - centerX
+                    val y = idx / sw - centerY
+                    val projection = x * ax + y * ay
+                    val width = -x * ay + y * ax
+                    projections[k] = projection; widths[k] = width
+                    pMin = minOf(pMin, projection); pMax = maxOf(pMax, projection); k++
+                }
+                val span = (pMax - pMin).coerceAtLeast(1.0)
+                val endBand = span * 0.22
+                var lowWidth = 0.0; var highWidth = 0.0; var lowCount = 0; var highCount = 0
+                var lowX = 0.0; var lowY = 0.0; var highX = 0.0; var highY = 0.0
+                for (idx in queue) {
+                    val x = idx % sw - centerX
+                    val y = idx / sw - centerY
+                    val projection = x * ax + y * ay
+                    val width = -x * ay + y * ax
+                    if (projection < pMin + endBand) {
+                        lowWidth += width; lowCount++; lowX += idx % sw; lowY += idx / sw
+                    }
+                    if (projection > pMax - endBand) {
+                        highWidth += width; highCount++; highX += idx % sw; highY += idx / sw
+                    }
+                }
+                val lowMean = if (lowCount > 0) lowWidth / lowCount else 0.0
+                val highMean = if (highCount > 0) highWidth / highCount else 0.0
+                val lowVar = if (lowCount > 1) queue.indices.filter { projections[it] < pMin + endBand }.map { (widths[it] - lowMean) * (widths[it] - lowMean) }.average() else Double.POSITIVE_INFINITY
+                val highVar = if (highCount > 1) queue.indices.filter { projections[it] > pMax - endBand }.map { (widths[it] - highMean) * (widths[it] - highMean) }.average() else Double.POSITIVE_INFINITY
+                val tipX: Double
+                val tipY: Double
+                if (lowVar <= highVar) {
+                    tipX = lowX / lowCount.coerceAtLeast(1); tipY = lowY / lowCount.coerceAtLeast(1)
+                } else {
+                    tipX = highX / highCount.coerceAtLeast(1); tipY = highY / highCount.coerceAtLeast(1)
+                }
                 val score = n * aspect
                 if (score > bestScore) {
                     bestScore = score
-                    best = TrackPoint((sumX.toFloat() / n) * step, (sumY.toFloat() / n) * step)
+                    best = TrackPoint((tipX * step).toFloat(), (tipY * step).toFloat())
                 }
             }
         }
