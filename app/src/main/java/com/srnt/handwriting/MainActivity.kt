@@ -35,7 +35,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var samplePreview: ImageView
     private val executor = Executors.newSingleThreadExecutor()
     private val busy = AtomicBoolean(false)
-    private val recognizer by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
+    private val recognizerDelegate = lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
+    private val recognizer by recognizerDelegate
     private var selectedX = -1f
     private var selectedY = -1f
     private var template: IntArray? = null
@@ -240,7 +241,7 @@ class MainActivity : ComponentActivity() {
         FileOutputStream(f).use { b.compress(Bitmap.CompressFormat.PNG,100,it) }
         status.text="Лист сохранён: ${f.name}"
     }
-    override fun onDestroy() { super.onDestroy(); executor.shutdown(); if(::recognizer.isInitialized) recognizer.close() }
+    override fun onDestroy() { super.onDestroy(); executor.shutdown(); if(recognizerDelegate.isInitialized()) recognizer.close() }
 
     private inner class HandwritingSheet : View(this@MainActivity) {
         private val paths=mutableListOf<Path>(); private var active:Path?=null
