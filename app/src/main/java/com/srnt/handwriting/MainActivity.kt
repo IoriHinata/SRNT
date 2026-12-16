@@ -36,7 +36,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var status: TextView
     private lateinit var recognized: TextView
     private val cameraExecutor = Executors.newSingleThreadExecutor()
-    private val recognizer by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
+    private val recognizerDelegate = lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
+    private val recognizer by recognizerDelegate
     private val processingText = AtomicBoolean(false)
 
     private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -208,7 +209,7 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         super.onDestroy()
         cameraExecutor.shutdown()
-        if (::recognizer.isInitialized) recognizer.close()
+        if (recognizerDelegate.isInitialized()) recognizer.close()
     }
 
     private class DrawingView(context: android.content.Context) : View(context) {
